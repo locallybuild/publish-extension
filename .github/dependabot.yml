@@ -1,0 +1,13 @@
+version: 2
+updates:
+  # The workflows under .github/workflows, and action.yml at the root if it
+  # ever uses another action. Actions are pinned to a commit SHA with the
+  # version in a comment, which Dependabot keeps up to date.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns:
+          - "*"

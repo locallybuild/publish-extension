@@ -1,0 +1,98 @@
+name: Publish a Locally extension
+description: Check a built Locally extension's archives, create the GitHub release for the tag with them, and submit it to Locally for review.
+
+inputs:
+  extension:
+    description: The extension's name without its namespace, such as `resend`.
+    required: true
+  namespace:
+    description: The publisher namespace the extension belongs to.
+    default: locallybuild
+  dist:
+    description: The directory holding the archives and their `.sha256` files. Everything in it is attached to the release.
+    default: dist
+  tag:
+    description: The release tag. It must be `v` followed by a semantic version, and the tag this run was started by.
+    default: ${{ github.ref_name }}
+  release-notes:
+    description: Path to a file holding the release notes. Leave empty to use GitHub's generated notes.
+    default: ''
+  api-url:
+    description: The Locally API's base URL, without a trailing slash.
+    default: https://api.locally.build
+  submit:
+    description: Whether to submit the release to Locally, `true` or `false`.
+    default: 'true'
+  github-token:
+    description: The token used to create the release, which needs the `contents` write permission.
+    default: ${{ github.token }}
+
+outputs:
+  release-url:
+    description: The GitHub release's URL.
+    value: ${{ steps.release.outputs.release-url }}
+  submission-uuid:
+    description: The Locally submission's UUID, or empty when the release wasn't submitted.
+    value: ${{ steps.submit.outputs.submission-uuid }}
+
+runs:
+  using: composite
+  steps:
+    # Inputs reach the scripts only through env, never interpolated into a
+    # script, so they can't inject shell.
+    - name: Check inputs
+      shell: bash
+      env:
+        INPUT_EXTENSION: ${{ inputs.extension }}
+        INPUT_NAMESPACE: ${{ inputs.namespace }}
+        INPUT_TAG: ${{ inputs.tag }}
+        INPUT_API_URL: ${{ inputs.api-url }}
+        INPUT_SUBMIT: ${{ inputs.submit }}
+      run: '"$GITHUB_ACTION_PATH/scripts/check-inputs.sh"'
+
+    - name: Check the archives
+      shell: bash
+      env:
+        INPUT_EXTENSION: ${{ inputs.extension }}
+        INPUT_TAG: ${{ inputs.tag }}
+        INPUT_DIST: ${{ inputs.dist }}
+      run: '"$GITHUB_ACTION_PATH/scripts/check-dist.sh"'
+
+    - name: Read the extension's metadata
+      shell: bash
+      env:
+        INPUT_EXTENSION: ${{ inputs.extension }}
+        INPUT_TAG: ${{ inputs.tag }}
+        INPUT_DIST: ${{ inputs.dist }}
+      run: '"$GITHUB_ACTION_PATH/scripts/metadata.sh"'
+
+    # Before the release is created, so a run that can't submit fails without
+    # leaving a release behind.
+    - name: Check whether to submit
+      id: decide
+      shell: bash
+      env:
+        INPUT_SUBMIT: ${{ inputs.submit }}
+      run: '"$GITHUB_ACTION_PATH/scripts/submit.sh" check'
+
+    - name: Create the GitHub release
+      id: release
+      shell: bash
+      env:
+        INPUT_TAG: ${{ inputs.tag }}
+        INPUT_DIST: ${{ inputs.dist }}
+        INPUT_RELEASE_NOTES: ${{ inputs.release-notes }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        GH_REPO: ${{ github.repository }}
+      run: '"$GITHUB_ACTION_PATH/scripts/create-release.sh"'
+
+    - name: Submit to Locally
+      id: submit
+      if: steps.decide.outputs.enabled == 'true'
+      shell: bash
+      env:
+        INPUT_EXTENSION: ${{ inputs.extension }}
+        INPUT_NAMESPACE: ${{ inputs.namespace }}
+        INPUT_TAG: ${{ inputs.tag }}
+        INPUT_API_URL: ${{ inputs.api-url }}
+      run: '"$GITHUB_ACTION_PATH/scripts/submit.sh" send'

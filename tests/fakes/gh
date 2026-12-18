@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Stand-in for gh in the tests. Logs every call to $FAKE/gh.calls (one line
+# per call) and $FAKE/gh.log (one argument per line, a blank line between
+# calls), then answers from files in $FAKE:
+#
+#   release.json     the release returned for releases/tags/<tag>; without it
+#                    that call is a 404
+#   assets/<id>      the bytes of release asset <id>
+#   FAKE_API_FAIL    when set, every gh api call fails with this message
+#   FAKE_CREATE_FAIL when set, gh release create fails with this message
+#   FAKE_CREATE_STDOUT what gh release create prints (default: the URL)
+#   FAKE_CREATE_NO_RELEASE when set, gh release create doesn't write
+#                    release.json, so the release can't be read back
+set -u
+printf '%s\n' "$*" >>"$FAKE/gh.calls"
+{
+	printf '%s\n' "$@"
+	echo
+} >>"$FAKE/gh.log"
+
+if [ "$1" = release ]; then
+	case $2 in
+	create)
+		if [ -n "${FAKE_CREATE_FAIL-}" ]; then
+			echo "$FAKE_CREATE_FAIL" >&2
+			exit 1
+		fi
+		# Unless FAKE_CREATE_NO_RELEASE is set, the release now exists.
+		if [ -z "${FAKE_CREATE_NO_RELEASE-}" ]; then
+			printf '{"html_url":"https://github.com/%s/releases/tag/%s","draft":false,"assets":[]}\n' \
+				"$GH_REPO" "$3" >"$FAKE/release.json"
+		fi
+		echo "${FAKE_CREATE_STDOUT:-https://github.com/$GH_REPO/releases/tag/$3}"
+		;;
+	esac
+	# upload, delete and edit are only logged, so tests can check they
+	# never happen.
+	exit 0
+fi
+
+if [ "$1" != api ]; then
+	echo "fake gh: unexpected command: $*" >&2
+	exit 2
+fi
+shift
+path='' jq_expr=''
+while [ $# -gt 0 ]; do
+	case $1 in
+	-H | --header | -X | --method) shift ;;
+	--jq | -q) jq_expr=$2 && shift ;;
+	-*) ;;
+	*) path=$1 ;;
+	esac
+	shift
+done
+
+if [ -n "${FAKE_API_FAIL-}" ]; then
+	echo "$FAKE_API_FAIL" >&2
+	exit 1
+fi
+
+respond() {
+	if [ -n "$jq_expr" ]; then
+		jq -r "$jq_expr"
+	else
+		cat
+	fi
+}
+
+case $path in
+repos/*/releases/tags/*)
+	if [ -f "$FAKE/release.json" ]; then
+		respond <"$FAKE/release.json"
+	else
+		echo '{"message":"Not Found","status":"404"}'
+		echo 'gh: Not Found (HTTP 404)' >&2
+		exit 1
+	fi
+	;;
+repos/*/releases/assets/*)
+	cat "$FAKE/assets/${path##*/}"
+	;;
+*)
+	echo "fake gh: unexpected api path: $path" >&2
+	exit 2
+	;;
+esac

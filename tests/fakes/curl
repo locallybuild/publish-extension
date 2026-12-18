@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Stand-in for curl in the tests. Logs every call's arguments to
+# $FAKE/curl.log (one per line, a blank line between calls). A call whose URL
+# has an audience= parameter is the OIDC token request: its stdin (a curl
+# config holding the request token) is saved to $FAKE/token-request.config
+# and it answers {"value": $FAKE_ID_TOKEN}, or fails when FAKE_TOKEN_FAIL is
+# set. Any other call is the publish request: its body (stdin) is saved to
+# $FAKE/publish-body.json, $FAKE_PUBLISH_RESPONSE is written to the -o file
+# and $FAKE_PUBLISH_STATUS (default 202) is printed for -w '%{http_code}'.
+# FAKE_CURL_EXIT makes the publish request fail as if it couldn't connect.
+set -u
+{
+	printf '%s\n' "$@"
+	echo
+} >>"$FAKE/curl.log"
+
+out='' url='' stdin=''
+while [ $# -gt 0 ]; do
+	case $1 in
+	-o | --output) out=$2 && shift ;;
+	-K | --config) [ "$2" = - ] && stdin=1 && shift ;;
+	--data-binary | -d | --data) [ "$2" = @- ] && stdin=1 && shift ;;
+	-w | -H | -A | --max-time | --retry | --retry-delay | -X | --proto | --proto-redir) shift ;;
+	--)
+		url=$2
+		shift
+		;;
+	-*) ;;
+	*) url=$1 ;;
+	esac
+	shift
+done
+
+case $url in
+*audience=*)
+	[ -n "$stdin" ] && cat >"$FAKE/token-request.config"
+	if [ -n "${FAKE_TOKEN_FAIL-}" ]; then
+		echo "curl: (22) The requested URL returned error: 403" >&2
+		exit 22
+	fi
+	printf '{"count":1,"value":"%s"}\n' "$FAKE_ID_TOKEN"
+	;;
+*)
+	[ -n "$stdin" ] && cat >"$FAKE/publish-body.json"
+	if [ -n "${FAKE_CURL_EXIT-}" ]; then
+		echo "curl: (7) Failed to connect to the server" >&2
+		exit "$FAKE_CURL_EXIT"
+	fi
+	[ -n "$out" ] && printf '%s' "${FAKE_PUBLISH_RESPONSE-}" >"$out"
+	printf '%s' "${FAKE_PUBLISH_STATUS:-202}"
+	;;
+esac

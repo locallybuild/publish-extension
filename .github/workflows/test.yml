@@ -1,0 +1,187 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.ref }}
+  # Never cancel the e2e job part way, which could leave its tag behind.
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Shellcheck and bats
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install bats and shellcheck
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bats shellcheck
+
+      - name: Shellcheck
+        run: shellcheck -x scripts/*.sh tests/fakes/*
+
+      - name: Bats
+        run: bats tests/
+
+  # Runs this checkout of the action against this repository, with a
+  # throwaway pre-release tag and release that are deleted afterwards. It
+  # doesn't submit to Locally. Only on workflow_dispatch, because it pushes a
+  # tag and creates a release.
+  e2e:
+    name: End to end
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: v0.0.0-e2e.${{ github.run_id }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build fixture archives
+        run: |
+          set -euo pipefail
+          # build target contents: one archive and .sha256 the way extension
+          # repos' release builds write them, reproducibly (timestamps from
+          # the commit, no owner names, gzip -n), so that building again
+          # gives byte-identical files.
+          build() {
+            local target=$1 contents=$2 bin=locally-extension-e2e work
+            [ "${target%-*}" = windows ] && bin="$bin.exe"
+            local archive="locally-extension-e2e-$target-v${TAG#v}.tar.gz"
+            work=$(mktemp -d)
+            printf '%s\n' "$contents" >"$work/$bin"
+            chmod 0755 "$work/$bin"
+            (cd "$work" && sha256sum "$bin") >"e2e-dist/$archive.sha256"
+            tar --sort=name --mtime="@$(git log -1 --format=%ct)" --owner=0 --group=0 --numeric-owner \
+              -cf - -C "$work" "$bin" | gzip -n >"e2e-dist/$archive"
+            rm -rf "$work"
+          }
+          # build_all builds the fixtures from scratch.
+          build_all() {
+            rm -rf e2e-dist
+            mkdir e2e-dist
+            # The runner's binary answers `metadata`, which the action runs.
+            metadata=$(printf '{"name":"e2e","version":"%s"}' "${TAG#v}")
+            build linux-amd64 "$(printf '#!/bin/sh\necho %s' "'$metadata'")"
+            build windows-arm64 "e2e windows"
+          }
+          build_all
+          declare -f build build_all >"$RUNNER_TEMP/build.sh"
+
+      - name: Push the throwaway tag
+        run: |
+          git tag "$TAG"
+          git push origin "refs/tags/$TAG"
+
+      # GitHub doesn't let a workflow override GITHUB_REF, so the tag this run
+      # stands for is passed in PUBLISH_EXTENSION_TEST_REF, which the action
+      # only accepts with submit: false.
+      - name: Publish (creates the release)
+        id: first
+        uses: ./
+        env:
+          PUBLISH_EXTENSION_TEST_REF: refs/tags/${{ env.TAG }}
+        with:
+          extension: e2e
+          dist: e2e-dist
+          tag: ${{ env.TAG }}
+          submit: 'false'
+
+      - name: Check the release
+        env:
+          RELEASE_URL: ${{ steps.first.outputs.release-url }}
+          SUBMISSION_UUID: ${{ steps.first.outputs.submission-uuid }}
+        run: |
+          set -euo pipefail
+          failed=0
+          fail() { echo "::error::$*"; failed=1; }
+          [ "$RELEASE_URL" = "https://github.com/$GH_REPO/releases/tag/$TAG" ] || fail "release-url was '$RELEASE_URL'"
+          [ -z "$SUBMISSION_UUID" ] || fail "submission-uuid should be empty with submit: false"
+          got=$(gh release view "$TAG" --json assets --jq '[.assets[].name] | sort | join(" ")')
+          want=$(find e2e-dist -type f -printf '%f\n' | sort | paste -sd' ' -)
+          [ "$got" = "$want" ] || fail "release assets are '$got', expected '$want'"
+          [ "$(gh release view "$TAG" --json isPrerelease --jq .isPrerelease)" = true ] || fail "a v0.0.0-e2e tag should make a pre-release"
+          [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false ] || fail "the release shouldn't be a draft"
+          [ "$failed" -eq 0 ]
+          gh api "repos/$GH_REPO/releases/tags/$TAG" --jq '[.assets[] | .name + " " + (.digest // "")] | sort | .[]' >"$RUNNER_TEMP/digests-before"
+
+      # A re-run rebuilds the archives, so rebuild them here too: this only
+      # passes if the build is reproducible.
+      - name: Rebuild the fixtures
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/build.sh"
+          build_all
+
+      - name: Publish again (re-run with rebuilt, identical files)
+        id: again
+        uses: ./
+        env:
+          PUBLISH_EXTENSION_TEST_REF: refs/tags/${{ env.TAG }}
+        with:
+          extension: e2e
+          dist: e2e-dist
+          tag: ${{ env.TAG }}
+          submit: 'false'
+
+      - name: Check the re-run reused the release
+        env:
+          FIRST_URL: ${{ steps.first.outputs.release-url }}
+          AGAIN_URL: ${{ steps.again.outputs.release-url }}
+        run: |
+          set -euo pipefail
+          if [ "$AGAIN_URL" != "$FIRST_URL" ]; then
+            echo "::error::the re-run's release-url '$AGAIN_URL' differs from '$FIRST_URL'"
+            exit 1
+          fi
+
+      - name: Change an archive
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/build.sh"
+          build linux-amd64 "e2e linux, rebuilt differently"
+
+      - name: Publish a changed archive (must fail)
+        id: changed
+        continue-on-error: true
+        uses: ./
+        env:
+          PUBLISH_EXTENSION_TEST_REF: refs/tags/${{ env.TAG }}
+        with:
+          extension: e2e
+          dist: e2e-dist
+          tag: ${{ env.TAG }}
+          submit: 'false'
+
+      - name: Check the changed archive was refused and nothing was replaced
+        env:
+          OUTCOME: ${{ steps.changed.outcome }}
+        run: |
+          set -euo pipefail
+          if [ "$OUTCOME" != failure ]; then
+            echo "::error::publishing a changed archive over an existing release should fail, but was $OUTCOME"
+            exit 1
+          fi
+          gh api "repos/$GH_REPO/releases/tags/$TAG" --jq '[.assets[] | .name + " " + (.digest // "")] | sort | .[]' >"$RUNNER_TEMP/digests-after"
+          if ! diff "$RUNNER_TEMP/digests-before" "$RUNNER_TEMP/digests-after"; then
+            echo "::error::the release's assets changed"
+            exit 1
+          fi
+
+      - name: Delete the release and tag
+        if: always()
+        run: |
+          gh release delete "$TAG" --yes --cleanup-tag || true
+          git push origin --delete "refs/tags/$TAG" 2>/dev/null || true
